@@ -259,6 +259,10 @@ fn shear_diffuse(x:u32,h_static:f32,depth:f32,speed:f32){
     let hl=select(height,terrain[select(0u,x-1u,x>0u)].x,x>0u);
     let hr=select(height,terrain[min(x+1u,cfg.nx-1u)].x,x+1u<cfg.nx);
     let slope=max(0.,max(height-hl,height-hr));
+    // Only a face carrying actual downhill outflow from column x can erode the
+    // static bed: an uncaptured neighbor column blocked by mobile sand (terrain
+    // near 0 with zero outflow) must not erode a captured floor slab in place.
+    let sl_out=max(select(0.,max(0.,height-hl),fl.y<0.),select(0.,max(0.,height-hr),fr.y>0.));
 
     let c_b=bed_surface_coarse(base,h_static,coarse_share(r,.45));
     let th1=mix(MAKSE_TH11,MAKSE_TH12,c_b);
@@ -270,14 +274,17 @@ fn shear_diffuse(x:u32,h_static:f32,depth:f32,speed:f32){
 
     if r_tot>1e-12{
         var ero1=0.;var ero2=0.;
-        if v_loc>0.&&h_static>1.{
+        if v_loc>0.&&h_static>1.&&height-h_static<1.5{
             let r_eff=min(r_tot,.4*BED_PACKING);
-            if slope>th1{ero1=min(.05*BED_PACKING,gam_dt*(slope-th1)*r_eff*(1.-c_b));}
-            if slope>th2{ero2=min(.05*BED_PACKING,gam_dt*(slope-th2)*r_eff*c_b);}
+            if sl_out>th1{ero1=min(.05*BED_PACKING,gam_dt*(sl_out-th1)*r_eff*(1.-c_b));}
+            if sl_out>th2{ero2=min(.05*BED_PACKING,gam_dt*(sl_out-th2)*r_eff*c_b);}
         }
         let ero=ero1+ero2;
         if ero>0.{
-            let dh_e=min(h_static,ero/BED_PACKING);
+            // Cap erosion depth to the Hele-Shaw surface shear layer (<= 1.5
+            // cells; normal BCRE rolling layers stay <= 0.25 cells) so erosion
+            // never penetrates deep into a static bed block.
+            let dh_e=min(min(h_static,ero/BED_PACKING),max(0.,1.5-(height-h_static)));
             h_static=h_static-dh_e;
             r=excess_above_static(x,h_static);
         }
