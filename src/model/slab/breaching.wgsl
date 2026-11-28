@@ -135,6 +135,17 @@ fn roof_share(start:vec2<i32>,roof:u32)->f32{
         if !open_water(cb){
             let gas_below=cb.volume.gas*cfg.h>=GRAIN_LAYER;
             if !gas_below{
+                // Packed mobile sand resting continuously on the deposit or the
+                // tank floor (no gas or open water beneath it) is part of the
+                // bottom pile, not an enclosed pocket inside the upper slab:
+                // grains shed from the roof above simply settle onto that pile.
+                var floor_pile=true;
+                for(var q=below-axis(1u);valid(q);q-=axis(1u)){
+                    let cq=cells[at(q)];
+                    if plug_deposit(cq){break;}
+                    if open_water(cq)||cq.volume.gas*cfg.h>=GRAIN_LAYER{floor_pile=false;break;}
+                }
+                if floor_pile{return 1.;}
                 let sup=geometry[SET_IN_ROW*cfg.n+roof_body(roof)].y;
                 if sup>0.{return sup;}
             }

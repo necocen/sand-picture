@@ -108,11 +108,16 @@ fn surface_normal(x:i32)->vec2<f32>{
 // has neither packed grains in contact (`LOOSE_PACKING`) nor a buttressing
 // bubble (`gas >= 0.25`) AND its bed lies more than 2.0 cells (at dx=1) or
 // 6.1 cells (at dx=4, slope 1.15 + 1.5 toe) below `y`.
-// Each workgroup processes one row (`wg.x = y`, `lid.x = x`) and snapshots
-// `bed_row_confined` before `workgroupBarrier()` so neighbor reads never race
-// with `release_bed(i)` updating `cells[i].volume` and `cells[i].bed`.
+// Each workgroup of `bed_release` processes one row (`wg.x = y`, `lid.x = x`)
+// and snapshots `bed_row_confined` before `workgroupBarrier()` so neighbor
+// reads never race with `release_bed(i)` updating `cells[i].volume` and
+// `cells[i].bed`.
+fn cell_confined_value(c:Cell)->bool{
+    let solid=max(c.volume.fine,0.)+max(c.volume.coarse,0.)+max(c.bed.x,0.)+max(c.bed.y,0.);
+    return c.volume.gas>=.25||solid>=LOOSE_PACKING;
+}
 var<workgroup> bed_row_confined:array<u32,256>;
-fn bed_cliff_unstable(x:i32,y:i32)->bool{
+fn bed_release_cliff_unstable(x:i32,y:i32)->bool{
     for(var dir=-1;dir<=1;dir+=2){
         let x1=x+dir;
         if x1<0||x1>=i32(cfg.nx){continue;}
@@ -127,13 +132,11 @@ fn bed_cliff_unstable(x:i32,y:i32)->bool{
     let in_bounds=y<cfg.ny&&x<cfg.nx;
     var confined=0u;
     if in_bounds{
-        let c=cells[y*cfg.nx+x];
-        let solid=max(c.volume.fine,0.)+max(c.volume.coarse,0.)+max(c.bed.x,0.)+max(c.bed.y,0.);
-        confined=select(0u,1u,c.volume.gas>=.25||solid>=LOOSE_PACKING);
+        confined=select(0u,1u,cell_confined_value(cells[y*cfg.nx+x]));
     }
     bed_row_confined[x]=confined;
     workgroupBarrier();
-    if in_bounds&&(terrain[x].x<=0.||f32(y)>terrain[x].y||bed_cliff_unstable(i32(x),i32(y))){
+    if in_bounds&&(terrain[x].x<=0.||f32(y)>terrain[x].y||bed_release_cliff_unstable(i32(x),i32(y))){
         release_bed(y*cfg.nx+x);
     }
 }

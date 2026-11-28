@@ -82,6 +82,18 @@ fn held_over_gap(x:u32,open:u32)->u32{
     }
     return open;
 }
+// Stability check against the read-only `arrival` snapshot used during
+// `bed_exchange` (never races with concurrent column writes to `cells`).
+fn arrival_cliff_unstable(x:i32,y:i32)->bool{
+    for(var dir=-1;dir<=1;dir+=2){
+        let x1=x+dir;
+        if x1<0||x1>=i32(cfg.nx){continue;}
+        if !cell_confined_value(arrival[u32(y)*cfg.nx+u32(x1)])&&f32(y)>terrain[u32(x1)].x+2.0{return true;}
+        let x4=x+4*dir;
+        if x4>=0&&x4<i32(cfg.nx)&&!cell_confined_value(arrival[u32(y)*cfg.nx+u32(x4)])&&f32(y)>terrain[u32(x4)].x+6.1{return true;}
+    }
+    return false;
+}
 // The capture in column x. Writes the reaction that stopped the captured
 // material to terrain[x].zw and its relocation to the faces' displacement.
 fn exchange_from_source(x:u32){
@@ -124,7 +136,7 @@ fn exchange_from_source(x:u32){
     let solid=m.x+m.y;let free=free_wet(c);if solid<=0.||free<=0.{return;}
     // Never lock a supercritical cliff or overhang into rigid static bed:
     // keep it mobile so it slumps naturally under full 2D granular mechanics.
-    if bed_cliff_unstable(i32(x),i32(first)){return;}
+    if arrival_cliff_unstable(i32(x),i32(first)){return;}
     let density=solid/free;let rests=on_pocket(x,first);
     let momentum=arriving_momentum(i);
     if solid>1e-30{terrain[2u*cfg.nx+x].w=dot(momentum,normal)/solid;}
@@ -178,7 +190,7 @@ fn exchange_from_source(x:u32){
     // suspension it sweeps. Where gas closes a face to the coarse grain, or
     // the tank's top leaves no room, nothing is captured in this update.
     for(var row=first+1u;row<cfg.ny&&overflow>0.;row++){
-        if bed_cliff_unstable(i32(x),i32(row)){return;}
+        if arrival_cliff_unstable(i32(x),i32(row)){return;}
         let f=2u*((row-1u)*cfg.nx+x)+1u;
         if !grain_crosses(f,GRAIN_DIAMETER.y){return;}
         let a=arrival[row*cfg.nx+x];let wet=free_wet(a);let g=grains(a);let s=g.x+g.y;
