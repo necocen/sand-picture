@@ -264,7 +264,7 @@ fn surface_pair(left:u32){
         let cfl_v=min(.40,v_roll*cfg.dt/cfg.h);
         var requested=path.aperture*split*cfl_v*r_donor;
         var depth_rec=max(d_r,GRAIN_LAYER);
-        if s_this>MAKSE_TH22+.08{
+        if s_this>grain_friction(share)+.22||r_tot<.01*packing{
             var mixture=share;
             let layer0=peel(donor,moving_depth(previous.x)/cfg.h*packing);
             if layer0.x+layer0.y>0.{mixture=layer0/(layer0.x+layer0.y);}
