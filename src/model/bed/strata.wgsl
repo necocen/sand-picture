@@ -14,20 +14,21 @@ const STRATA_HEADER:u32=3u;
 // Seconds a record outlasts a fall of its bed by more than a cell: a column
 // released for lost floor contact is usually captured again in place.
 const STRATA_HOLD:f32=1.;
-// Makse species-on-substrate critical slopes (th21 < th11 < th22 < th12)
-// derived from SPECIES_FRICTION = (0.32, 0.60), 3D tetrahedral sphere-pocket
-// geometry for white grit+flour (~80 um) vs coarse chromite (185 um, Rd=2.31),
-// and Hele-Shaw wall friction KINETIC_FRICTION * d_roll / PLATE_GAP (~0.112).
-const MAKSE_TH21:f32=0.388;
-const MAKSE_TH11:f32=0.432;
-const MAKSE_TH22:f32=0.712;
-const MAKSE_TH12:f32=0.926;
-// Submerged rolling-layer speed (m/s) and pocket-encounter exchange rate
-// gamma = ROLL_SPEED / d_mean (~81.4 /s; zero free parameters).
-const ROLL_SPEED:f32=0.012;
-// Bed-surface roughness interaction depth (~0.55 mm ~ 3 coarse diameters;
+// Makse species-on-substrate critical slopes (th21 < th11 < th22 < th12):
+// pure 3D tetrahedral sphere-pocket frictions (0.277, 0.320, 0.600, 0.804)
+// from SPECIES_FRICTION = (0.32, 0.60) and white grit+flour (~80 um) vs
+// coarse chromite (185 um, Rd = 2.31), plus Hele-Shaw wall-friction shift
+// KINETIC_FRICTION * d_wall / PLATE_GAP (0.32 * 0.65 mm / 1.0 mm = 0.208).
+const MAKSE_TH21:f32=0.485;
+const MAKSE_TH11:f32=0.528;
+const MAKSE_TH22:f32=0.808;
+const MAKSE_TH12:f32=1.012;
+// Characteristic submerged rolling speed scale (m/s) ~ mean Stokes speed;
+// actual speed scales as ROLL_SPEED_SCALE * sin(theta) * sqrt(d_R / (2.5 d_c)).
+const ROLL_SPEED_SCALE:f32=0.022;
+// Bed-surface roughness interaction depth (~0.69 mm ~ 3.7 coarse diameters;
 // Cizeau, Makse & Stanley 1999, PRE 59, 4408).
-const BED_ROUGHNESS_SLICES:u32=4u;
+const BED_ROUGHNESS_SLICES:u32=5u;
 
 fn strata_base(x:u32)->u32{return x*(STRATA_HEADER+cfg.ny*STRATA_RES);}
 // The solid (cell volumes) one slice of cell c's bed holds at its packing.
@@ -126,9 +127,79 @@ fn bed_surface_coarse(base:u32,h_static:f32,fallback:f32)->f32{
     if cnt==0u{return fallback;}
     return sum/f32(cnt);
 }
-// Updates the strata record and runs symmetric Makse-Cizeau-Stanley BCRE
-// capture/erosion between the frozen static bed (`h_static`) and the unfrozen
-// rolling layer `R = (R_fine, R_coarse)` riding above it.
+// Conservative Duan et al. (2021, JFM 918) pure shear diffusion
+// D = 0.046 * gamma_dot * d_mean^2 inside the top active shearing slices of
+// column x's frozen bed (zero empirical segregation advection). Swaps across
+// a cell boundary exchange equal fine/coarse volumes (and bed powder) in
+// `cells.bed` so mass and strata stay consistent.
+fn shear_diffuse(x:u32,h_static:f32,depth:f32,speed:f32){
+    let dz=cfg.h/f32(STRATA_RES);
+    if depth<=dz||speed<=0.{return;}
+    let h_sl=h_static*f32(STRATA_RES);
+    if h_sl<=1.5{return;}
+    let sbase=strata_base(x);
+    let k_top=min(u32(ceil(h_sl))-1u,cfg.ny*STRATA_RES-1u);
+    let n_sl=clamp(u32(round(depth/dz)),2u,STRATA_RES);
+    var k_bot=select(0u,k_top+1u-n_sl,k_top+1u>n_sl);
+    let y_top=k_top/STRATA_RES;
+    let y_bot=k_bot/STRATA_RES;
+    if slice_solid(cells[y_top*cfg.nx+x])<=0.{return;}
+    if y_bot<y_top&&slice_solid(cells[y_bot*cfg.nx+x])<=0.{k_bot=y_top*STRATA_RES;}
+    if k_top<=k_bot{return;}
+    let count=k_top-k_bot+1u;
+    let gamma_dot=speed/max(depth,GRAIN_LAYER);
+    let d_mean=.5*(GRAIN_DIAMETER.x+GRAIN_DIAMETER.y);
+    let d_dt_dz2=min(.20,.046*gamma_dot*d_mean*d_mean*cfg.dt/(dz*dz));
+    let base=sbase+STRATA_HEADER;
+    var cs:array<f32,8>;
+    var fills:array<f32,8>;
+    for(var j=0u;j<count;j++){
+        let k=k_bot+j;
+        cs[j]=clamp(strata[base+k].x,0.,1.);
+        fills[j]=clamp(h_sl-f32(k),0.,1.);
+    }
+    var flx:array<f32,8>;
+    for(var j=0u;j+1u<count;j++){
+        let c_lo=cs[j];let c_hi=cs[j+1u];
+        let max_down=min(c_hi*fills[j+1u],(1.-c_lo)*fills[j])*.45;
+        let max_up=min((1.-c_hi)*fills[j+1u],c_lo*fills[j])*.45;
+        var f=clamp(d_dt_dz2*(c_hi-c_lo),-max_up,max_down);
+        let k_hi=k_bot+j+1u;
+        if k_hi%STRATA_RES==0u{
+            let yh=k_hi/STRATA_RES;let yl=yh-1u;
+            let ih=yh*cfg.nx+x;let il=yl*cfg.nx+x;
+            let sf=min(slice_solid(cells[ih]),slice_solid(cells[il]));
+            if sf<=0.{f=0.;}else{
+                var dv=f*sf;
+                let bh=cells[ih].bed;let bl=cells[il].bed;
+                if dv>0.{dv=min(dv,min(bh.y,bl.x)*.95);}
+                else{dv=-min(-dv,min(bh.x,bl.y)*.95);}
+                f=dv/sf;
+                if dv!=0.{
+                    cells[il].bed.x=bl.x-dv;cells[il].bed.y=bl.y+dv;
+                    cells[ih].bed.x=bh.x+dv;cells[ih].bed.y=bh.y-dv;
+                    var dp=0.;
+                    if dv>0.&&bl.x>0.{dp=dv*cells[il].powder.bed/bl.x;}
+                    else if dv<0.&&bh.x>0.{dp=dv*cells[ih].powder.bed/bh.x;}
+                    cells[il].powder.bed=max(0.,cells[il].powder.bed-dp);
+                    cells[ih].powder.bed=max(0.,cells[ih].powder.bed+dp);
+                }
+            }
+        }
+        flx[j]=f;
+    }
+    for(var j=0u;j+1u<count;j++){
+        let f=flx[j];
+        if f!=0.{
+            cs[j]=clamp(cs[j]+f/max(fills[j],1e-6),0.,1.);
+            cs[j+1u]=clamp(cs[j+1u]-f/max(fills[j+1u],1e-6),0.,1.);
+        }
+    }
+    for(var j=0u;j<count;j++){strata[base+k_bot+j].x=cs[j];}
+}
+// Updates the strata record, runs symmetric Makse-Cizeau-Stanley BCRE
+// capture/erosion using the local rolling speed from `terrain[nx+...]`, and
+// applies conservative Duan et al. (2021) shear diffusion across active slices.
 @compute @workgroup_size(128) fn record_strata(@builtin(global_invocation_id) id:vec3<u32>){
     let x=id.x;if x>=cfg.nx{return;}let base=strata_base(x);
     let header=strata[base];let hold=strata[base+2u].x;
@@ -172,6 +243,14 @@ fn bed_surface_coarse(base:u32,h_static:f32,fallback:f32)->f32{
     if height>0.{r=excess_above_static(x,h_static);}
     let r_tot=r.x+r.y;
 
+    // Local rolling speed and thickness from the previous update's surface sweep.
+    let fl=select(vec4<f32>(0.),terrain[cfg.nx+select(0u,x-1u,x>0u)],x>0u);
+    let fr=select(vec4<f32>(0.),terrain[cfg.nx+min(x,cfg.nx-1u)],x+1u<cfg.nx);
+    let sp_l=select(0.,abs(fl.y)/max(fl.x,GRAIN_LAYER),fl.x>0.);
+    let sp_r=select(0.,abs(fr.y)/max(fr.x,GRAIN_LAYER),fr.x>0.);
+    let v_loc=max(sp_l,sp_r);
+    let d_r=(r_tot/BED_PACKING)*cfg.h;
+
     // Downhill slope magnitude from column x (0 at a valley bottom or side wall,
     // which nucleates the uphill Makse stopping kink).
     let hl=select(height,terrain[select(0u,x-1u,x>0u)].x,x>0u);
@@ -182,20 +261,21 @@ fn bed_surface_coarse(base:u32,h_static:f32,fallback:f32)->f32{
     let th1=mix(MAKSE_TH11,MAKSE_TH12,c_b);
     let th2=mix(MAKSE_TH21,MAKSE_TH22,c_b);
     let d_mean=.5*(GRAIN_DIAMETER.x+GRAIN_DIAMETER.y);
-    let gam_dt=(ROLL_SPEED/d_mean)*cfg.dt;
+    // Pocket-encounter exchange rate v_loc / d_mean when rolling, with a
+    // Stokes-settling arrest floor (~6 mm/s) when stalled in a valley or flat.
+    let gam_dt=(max(v_loc,.006)/d_mean)*cfg.dt;
 
     if r_tot>1e-12{
         var ero1=0.;var ero2=0.;
-        let r_eff=min(r_tot,.4*BED_PACKING);
-        if slope>th1&&h_static>1.{ero1=min(.06*BED_PACKING,gam_dt*(slope-th1)*r_eff*(1.-c_b));}
-        if slope>th2&&h_static>1.{ero2=min(.06*BED_PACKING,gam_dt*(slope-th2)*r_eff*c_b);}
+        if v_loc>0.&&h_static>1.{
+            let r_eff=min(r_tot,.4*BED_PACKING);
+            if slope>th1{ero1=min(.05*BED_PACKING,gam_dt*(slope-th1)*r_eff*(1.-c_b));}
+            if slope>th2{ero2=min(.05*BED_PACKING,gam_dt*(slope-th2)*r_eff*c_b);}
+        }
         let ero=ero1+ero2;
         if ero>0.{
             let dh_e=min(h_static,ero/BED_PACKING);
-            // Lowering h_static exposes frozen slices into the rolling inventory R.
-            let h_new=h_static-dh_e;
-            // Re-read exact solid above h_new so R stays exact with cells.bed.
-            h_static=h_new;
+            h_static=h_static-dh_e;
             r=excess_above_static(x,h_static);
         }
         var dep1=0.;var dep2=0.;
@@ -208,6 +288,10 @@ fn bed_surface_coarse(base:u32,h_static:f32,fallback:f32)->f32{
             h_static=h_next;
             r=max(r-vec2<f32>(dep1,dep2),vec2<f32>(0.));
         }
+    }
+    // Pure Duan et al. (2021) shear diffusion across the active rolling depth.
+    if v_loc>0.&&d_r>cfg.h/f32(STRATA_RES){
+        shear_diffuse(x,h_static,d_r,v_loc);
     }
     // Fill live display slices strictly above the frozen partial slice so the
     // frozen slice at floor(h_static * STRATA_RES) is never overwritten while

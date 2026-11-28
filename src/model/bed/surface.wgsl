@@ -245,19 +245,25 @@ fn surface_pair(left:u32){
     let impact=select(.5*(terrain[left].zw+terrain[right].zw),vec2<f32>(0.),covered);
     var bed_powder=0.;if c.bed.x>0.{bed_powder=clamp(c.powder.bed/c.bed.x,0.,1.);}
     // Upright open bed surface: advect the BCRE rolling layer R = (R_fine, R_coarse)
-    // stored in strata[base + 1] downhill along the steepest available flank,
-    // plus a static-repose safety release if a cliff exceeds MAKSE_TH22 + 0.08.
+    // stored in strata[base + 1] at submerged sheet velocity
+    // v_roll = ROLL_SPEED_SCALE * sin(theta) * sqrt(d_R / (2.5 * GRAIN_LAYER)),
+    // so thick surges travel farther (thick bands) and thin trickles slow and
+    // pinch out mid-flank, plus a static-repose safety release above MAKSE_TH22 + 0.08.
     if abs(cfg.lateral)<=.5&&!covered&&path.source==top&&abs(slope)>0.{
         let s_this=abs(slope);
         let dbase=strata_base(donor);
         let r_donor=max(strata[dbase+1u],vec2<f32>(0.));
+        let r_tot=r_donor.x+r_donor.y;
         var s_other=0.;
         if donor==left&&left>0u{s_other=max(0.,hl-bed_height(left-1u));}
         else if donor==right&&right+1u<cfg.nx{s_other=max(0.,hr-bed_height(right+1u));}
         let split=s_this/max(s_this+s_other,1e-6);
-        let cfl_v=min(.40,ROLL_SPEED*cfg.dt/cfg.h)*min(1.,s_this/.35);
+        let d_r=(r_tot/max(packing,1e-6))*cfg.h;
+        let sin_th=s_this/sqrt(1.+s_this*s_this);
+        let v_roll=ROLL_SPEED_SCALE*sin_th*min(1.8,sqrt(max(d_r,0.)/(2.5*GRAIN_LAYER)));
+        let cfl_v=min(.40,v_roll*cfg.dt/cfg.h);
         var requested=path.aperture*split*cfl_v*r_donor;
-        var depth_rec=max((r_donor.x+r_donor.y)/max(packing,1e-6)*cfg.h,GRAIN_LAYER);
+        var depth_rec=max(d_r,GRAIN_LAYER);
         if s_this>MAKSE_TH22+.08{
             var mixture=share;
             let layer0=peel(donor,moving_depth(previous.x)/cfg.h*packing);
