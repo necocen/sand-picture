@@ -209,9 +209,12 @@ fn shear_diffuse(x:u32,h_static:f32,depth:f32,speed:f32){
         if hold==0.{strata[base+2u]=vec2<f32>(time,strata[base+2u].y);strata[base]=vec2<f32>(header.x,time);return;}
         if time-hold<STRATA_HOLD{strata[base]=vec2<f32>(header.x,time);return;}
     }
-    // Under sideways tilt or shake, flush any rolling layer straight into the
-    // static bed record as in the baseline model.
-    if abs(cfg.lateral)>.5{
+    // Under sideways tilt/shake, or when a resting slab/block is captured all at
+    // once (`height - header.x >= 0.5` cells in a single 8 ms update, such as an
+    // inverted slab landing on the floor after a turn), record each newly
+    // captured row cell-by-cell directly into frozen static strata (`R = 0`) so
+    // the block keeps its 2D texture and is never misread as a thick rolling layer.
+    if abs(cfg.lateral)>.5||height-header.x>=.5{
         if height>header.x{
             let lo=header.x*f32(STRATA_RES);let hi=min(height*f32(STRATA_RES),f32(cfg.ny*STRATA_RES));
             var row=cfg.ny;var share=.5;
