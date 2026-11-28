@@ -244,6 +244,44 @@ fn surface_pair(left:u32){
         -(dot(ambient,RHO)-RHO.x)*vec2<f32>(-cfg.lateral,cfg.gravity)/packing;
     let impact=select(.5*(terrain[left].zw+terrain[right].zw),vec2<f32>(0.),covered);
     var bed_powder=0.;if c.bed.x>0.{bed_powder=clamp(c.powder.bed/c.bed.x,0.,1.);}
+    // Upright open bed surface: advect the BCRE rolling layer R = (R_fine, R_coarse)
+    // stored in strata[base + 1] downhill along the steepest available flank,
+    // plus a static-repose safety release if a cliff exceeds MAKSE_TH22 + 0.08.
+    if abs(cfg.lateral)<=.5&&!covered&&path.source==top&&abs(slope)>0.{
+        let s_this=abs(slope);
+        let dbase=strata_base(donor);
+        let r_donor=max(strata[dbase+1u],vec2<f32>(0.));
+        var s_other=0.;
+        if donor==left&&left>0u{s_other=max(0.,hl-bed_height(left-1u));}
+        else if donor==right&&right+1u<cfg.nx{s_other=max(0.,hr-bed_height(right+1u));}
+        let split=s_this/max(s_this+s_other,1e-6);
+        let cfl_v=min(.40,ROLL_SPEED*cfg.dt/cfg.h)*min(1.,s_this/.35);
+        var requested=path.aperture*split*cfl_v*r_donor;
+        var depth_rec=max((r_donor.x+r_donor.y)/max(packing,1e-6)*cfg.h,GRAIN_LAYER);
+        if s_this>MAKSE_TH22+.08{
+            var mixture=share;
+            let layer0=peel(donor,moving_depth(previous.x)/cfg.h*packing);
+            if layer0.x+layer0.y>0.{mixture=layer0/(layer0.x+layer0.y);}
+            let rate=surface_rate(slope,height*cfg.h,packing,share,PowderShare(0.,bed_powder),white_powder(receiving),
+                load,impact,ambient,previous,grain_friction(mixture));
+            if abs(rate.domain_flux)>0.{
+                let amt=min(path.aperture*packing*abs(rate.domain_flux)*cfg.dt/cfg.h/cfg.h,moving_depth(rate.depth)/cfg.h*packing);
+                requested+=peel(donor,amt);
+                depth_rec=max(depth_rec,rate.depth);
+            }
+        }
+        if requested.x+requested.y<=1e-12{return;}
+        let room=bed_height(donor)*packing/max(requested.x+requested.y,1e-30);
+        let moved=transfer_surface(donor,receiver,requested*min(1.,room));
+        if moved.x+moved.y<=0.{return;}
+        strata[dbase+1u]=max(r_donor-moved,vec2<f32>(0.));
+        let rbase=strata_base(receiver);
+        strata[rbase+1u]=max(strata[rbase+1u],vec2<f32>(0.))+moved;
+        let domain=(moved.x+moved.y)/max(packing,1e-6);
+        let forward=donor==left;
+        terrain[cfg.nx+left]=vec4<f32>(depth_rec,select(-1.,1.,forward)*domain*cfg.h*cfg.h/cfg.dt,0.,0.);
+        return;
+    }
     // The moving layer is the column's top as it was laid, as deep as the
     // pair's last flow (peel). In a dense avalanche the grains of both
     // species are in contact and move together: the layer yields and runs
@@ -284,5 +322,6 @@ fn surface_pair(left:u32){
     let domain=(moved.x+moved.y)/packing;
     terrain[cfg.nx+left]=vec4<f32>(depth,select(-1.,1.,forward)*domain*cfg.h*cfg.h/cfg.dt,0.,0.);
 }
-@compute @workgroup_size(128) fn surface_even(@builtin(global_invocation_id) id:vec3<u32>){surface_pair(2u*id.x);}
-@compute @workgroup_size(128) fn surface_odd(@builtin(global_invocation_id) id:vec3<u32>){surface_pair(2u*id.x+1u);}
+fn sweep_parity()->u32{return u32(round(strata[0].y/cfg.dt))&1u;}
+@compute @workgroup_size(128) fn surface_even(@builtin(global_invocation_id) id:vec3<u32>){surface_pair(2u*id.x+sweep_parity());}
+@compute @workgroup_size(128) fn surface_odd(@builtin(global_invocation_id) id:vec3<u32>){surface_pair(2u*id.x+(1u-sweep_parity()));}
