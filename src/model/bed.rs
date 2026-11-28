@@ -25,12 +25,20 @@ impl Bed {
         let groups = n.div_ceil(128);
         let edges = (2 * n).div_ceil(128);
         let columns = nx.div_ceil(128);
+        let max_side = nx.max(ny);
+        assert!(
+            max_side <= 256,
+            "bed_release packs one row per workgroup of 256 threads"
+        );
         let bed = |entry, groups| Plan::new(Program::Model, entry, groups);
         Self {
             geometry: plans.add(bed("bed_geometry", columns)),
             occupancy: plans.add(bed("prepare_bed_occupancy", groups)),
             passage: plans.add(bed("prepare_bed_passage", edges)),
-            release: plans.add(bed("bed_release", groups)),
+            // One workgroup per row (up to max_side rows in both upright and
+            // 90-degree rotated orientations) with a workgroupBarrier() between
+            // reading row confinement and releasing cells.
+            release: plans.add(bed("bed_release", max_side)),
             exchange: plans.add(bed("bed_exchange", columns)),
             capture_source: plans.add(bed("capture_bed_source", groups)),
             begin_displacement: plans.add(bed("begin_displacement", edges)),

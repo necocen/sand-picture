@@ -108,24 +108,34 @@ fn surface_normal(x:i32)->vec2<f32>{
 // has neither packed grains in contact (`LOOSE_PACKING`) nor a buttressing
 // bubble (`gas >= 0.25`) AND its bed lies more than 2.0 cells (at dx=1) or
 // 6.1 cells (at dx=4, slope 1.15 + 1.5 toe) below `y`.
-fn cell_confined(x:i32,y:i32)->bool{
-    let c=cells[u32(y)*cfg.nx+u32(x)];
-    let solid=max(c.volume.fine,0.)+max(c.volume.coarse,0.)+max(c.bed.x,0.)+max(c.bed.y,0.);
-    return c.volume.gas>=.25||solid>=LOOSE_PACKING;
-}
+// Each workgroup processes one row (`wg.x = y`, `lid.x = x`) and snapshots
+// `bed_row_confined` before `workgroupBarrier()` so neighbor reads never race
+// with `release_bed(i)` updating `cells[i].volume` and `cells[i].bed`.
+var<workgroup> bed_row_confined:array<u32,256>;
 fn bed_cliff_unstable(x:i32,y:i32)->bool{
     for(var dir=-1;dir<=1;dir+=2){
         let x1=x+dir;
         if x1<0||x1>=i32(cfg.nx){continue;}
-        if !cell_confined(x1,y)&&f32(y)>terrain[u32(x1)].x+2.0{return true;}
+        if bed_row_confined[u32(x1)]==0u&&f32(y)>terrain[u32(x1)].x+2.0{return true;}
         let x4=x+4*dir;
-        if x4>=0&&x4<i32(cfg.nx)&&!cell_confined(x4,y)&&f32(y)>terrain[u32(x4)].x+6.1{return true;}
+        if x4>=0&&x4<i32(cfg.nx)&&bed_row_confined[u32(x4)]==0u&&f32(y)>terrain[u32(x4)].x+6.1{return true;}
     }
     return false;
 }
-@compute @workgroup_size(128) fn bed_release(@builtin(global_invocation_id) id:vec3<u32>){
-    let i=id.x;if i>=cfg.n{return;}let p=point(i);
-    if terrain[u32(p.x)].x<=0.||f32(p.y)>terrain[u32(p.x)].y||bed_cliff_unstable(p.x,p.y){release_bed(i);}
+@compute @workgroup_size(256) fn bed_release(@builtin(workgroup_id) wg:vec3<u32>,@builtin(local_invocation_id) lid:vec3<u32>){
+    let y=wg.x;let x=lid.x;
+    let in_bounds=y<cfg.ny&&x<cfg.nx;
+    var confined=0u;
+    if in_bounds{
+        let c=cells[y*cfg.nx+x];
+        let solid=max(c.volume.fine,0.)+max(c.volume.coarse,0.)+max(c.bed.x,0.)+max(c.bed.y,0.);
+        confined=select(0u,1u,c.volume.gas>=.25||solid>=LOOSE_PACKING);
+    }
+    bed_row_confined[x]=confined;
+    workgroupBarrier();
+    if in_bounds&&(terrain[x].x<=0.||f32(y)>terrain[x].y||bed_cliff_unstable(i32(x),i32(y))){
+        release_bed(y*cfg.nx+x);
+    }
 }
 // `height`: the bed's surface in cells from the floor; `top`: its highest
 // row; `open`: the row where it ends, whose free part takes the next sand
