@@ -154,12 +154,15 @@ fn covered_path(xa:u32,ya:u32,xb:u32,open:u32,diameter:f32)->SurfacePath{
 // grains moved. The packet keeps the donor's packing and pore water; the
 // same volume of xb's suspension comes back with its momentum, its grains'
 // stress and its powder.
-fn transfer_surface(xa:u32,xb:u32,requested:vec2<f32>)->vec2<f32>{
+fn transfer_surface(xa:u32,xb:u32,first_path:SurfacePath,requested:vec2<f32>)->vec2<f32>{
     var remaining=requested;var moved=vec2<f32>(0.);
     for(var part=0u;part<cfg.ny;part++){
         if remaining.x+remaining.y<=0.{break;}
-        let top=bed_top(xa);
-        let path=surface_path(xa,top,xb,bed_open(xb),select(GRAIN_DIAMETER.x,GRAIN_DIAMETER.y,cells[top*cfg.nx+xa].bed.y>0.));
+        var path=first_path;
+        if part>0u{
+            let top=bed_top(xa);
+            path=surface_path(xa,top,xb,bed_open(xb),select(GRAIN_DIAMETER.x,GRAIN_DIAMETER.y,cells[top*cfg.nx+xa].bed.y>0.));
+        }
         let ya=path.source;let ia=ya*cfg.nx+xa;let a=cells[ia];let domain=a.bed.z;
         let yb=path.row;let ib=yb*cfg.nx+xb;
         let b=cells[ib];let free=free_wet(b);
@@ -218,16 +221,20 @@ fn surface_pair(left:u32){
     // The history is cleared first: a pair that moves nothing leaves no
     // momentum for a later flow to inherit.
     terrain[cfg.nx+left]=vec4<f32>(0.);
-    let hl=bed_height(left);let hr=bed_height(right);var slope=hr-hl;
-    var donor=select(right,left,hl>=hr);var receiver=select(left,right,hl>=hr);
-    var top=bed_top(donor);var i=top*cfg.nx+donor;var c=cells[i];var solid=c.bed.x+c.bed.y;
+    let col_l=bed_column(left);let col_r=bed_column(right);
+    let hl=col_l.height;let hr=col_r.height;var slope=hr-hl;
+    let l_higher=hl>=hr;
+    var donor=select(right,left,l_higher);var receiver=select(left,right,l_higher);
+    var top=select(col_r.top,col_l.top,l_higher);
+    var open_r=select(col_l.open,col_r.open,l_higher);
+    var i=top*cfg.nx+donor;var c=cells[i];var solid=c.bed.x+c.bed.y;
     if solid<=0.||c.bed.z<=0.{return;}
-    var path=surface_path(donor,top,receiver,bed_open(receiver),select(GRAIN_DIAMETER.x,GRAIN_DIAMETER.y,c.bed.y>0.));
+    var path=surface_path(donor,top,receiver,open_r,select(GRAIN_DIAMETER.x,GRAIN_DIAMETER.y,c.bed.y>0.));
     // A covered face runs from the cover's lip, the donor's bed at the row
     // where its grains leave, down to the receiver's surface: the sand above
     // the lip is shut in and adds no slope. What arrives and what a stream
     // drags act on the column's top, not on this face.
-    let covered=path.gate<top;var height=bed_height(donor);
+    let covered=path.gate<top;var height=select(hr,hl,l_higher);
     if covered{
         height=f32(path.gate)+occupied_wet_fraction(cells[path.gate*cfg.nx+donor]);
         slope=select(height-hl,hr-height,donor==left);
@@ -237,26 +244,20 @@ fn surface_pair(left:u32){
     var share=c.bed.xy/solid;var packing=solid/c.bed.z;
     let receiving=cells[path.row*cfg.nx+receiver];
     let free=free_wet(receiving);if free<=0.{return;}
-    let ambient=fractions(receiving)/free;
-    // The packet changes places with the suspension, whose grains return
-    // uphill: its weight counts against the suspension's density.
-    let load=required_support(i,share,cfg.lateral)
-        -(dot(ambient,RHO)-RHO.x)*vec2<f32>(-cfg.lateral,cfg.gravity)/packing;
-    let impact=select(.5*(terrain[left].zw+terrain[right].zw),vec2<f32>(0.),covered);
-    var bed_powder=0.;if c.bed.x>0.{bed_powder=clamp(c.powder.bed/c.bed.x,0.,1.);}
     // Upright open bed surface: advect the BCRE rolling layer R = (R_fine, R_coarse)
     // stored in strata[base + 1] at submerged sheet velocity
     // v_roll = ROLL_SPEED_SCALE * sin(theta) * sqrt(d_R / (2.5 * GRAIN_LAYER)),
     // so thick surges travel farther (thick bands) and thin trickles slow and
-    // pinch out mid-flank, plus a static-repose safety release above MAKSE_TH22 + 0.08.
+    // pinch out mid-flank, plus a static-repose safety release on steep slopes
+    // or rotated cliffs without a rolling layer.
     if abs(cfg.lateral)<=.5&&!covered&&path.source==top&&abs(slope)>0.{
         let s_this=abs(slope);
         let dbase=strata_base(donor);
         let r_donor=max(strata[dbase+1u],vec2<f32>(0.));
         let r_tot=r_donor.x+r_donor.y;
         var s_other=0.;
-        if donor==left&&left>0u{s_other=max(0.,hl-bed_height(left-1u));}
-        else if donor==right&&right+1u<cfg.nx{s_other=max(0.,hr-bed_height(right+1u));}
+        if donor==left&&left>0u{s_other=max(0.,hl-terrain[left-1u].x);}
+        else if donor==right&&right+1u<cfg.nx{s_other=max(0.,hr-terrain[right+1u].x);}
         let split=s_this/max(s_this+s_other,1e-6);
         let d_r=(r_tot/max(packing,1e-6))*cfg.h;
         let sin_th=s_this/sqrt(1.+s_this*s_this);
@@ -264,7 +265,12 @@ fn surface_pair(left:u32){
         let cfl_v=min(.40,v_roll*cfg.dt/cfg.h);
         var requested=path.aperture*split*cfl_v*r_donor;
         var depth_rec=max(d_r,GRAIN_LAYER);
-        if s_this>grain_friction(share)+.22||r_tot<.01*packing{
+        if s_this>grain_friction(share)+.22||(r_tot<.01*packing&&s_this>SPECIES_FRICTION.x){
+            let ambient=fractions(receiving)/free;
+            let load=required_support(i,share,cfg.lateral)
+                -(dot(ambient,RHO)-RHO.x)*vec2<f32>(-cfg.lateral,cfg.gravity)/packing;
+            let impact=.5*(terrain[left].zw+terrain[right].zw);
+            var bed_powder=0.;if c.bed.x>0.{bed_powder=clamp(c.powder.bed/c.bed.x,0.,1.);}
             var mixture=share;
             let layer0=peel(donor,moving_depth(previous.x)/cfg.h*packing);
             if layer0.x+layer0.y>0.{mixture=layer0/(layer0.x+layer0.y);}
@@ -276,9 +282,9 @@ fn surface_pair(left:u32){
                 depth_rec=max(depth_rec,rate.depth);
             }
         }
-        if requested.x+requested.y<=1e-12{return;}
-        let room=bed_height(donor)*packing/max(requested.x+requested.y,1e-30);
-        let moved=transfer_surface(donor,receiver,requested*min(1.,room));
+        if requested.x+requested.y<=1e-7{return;}
+        let room=height*packing/max(requested.x+requested.y,1e-30);
+        let moved=transfer_surface(donor,receiver,path,requested*min(1.,room));
         if moved.x+moved.y<=0.{return;}
         strata[dbase+1u]=max(r_donor-moved,vec2<f32>(0.));
         let rbase=strata_base(receiver);
@@ -288,6 +294,13 @@ fn surface_pair(left:u32){
         terrain[cfg.nx+left]=vec4<f32>(depth_rec,select(-1.,1.,forward)*domain*cfg.h*cfg.h/cfg.dt,0.,0.);
         return;
     }
+    let ambient=fractions(receiving)/free;
+    // The packet changes places with the suspension, whose grains return
+    // uphill: its weight counts against the suspension's density.
+    let load=required_support(i,share,cfg.lateral)
+        -(dot(ambient,RHO)-RHO.x)*vec2<f32>(-cfg.lateral,cfg.gravity)/packing;
+    let impact=select(.5*(terrain[left].zw+terrain[right].zw),vec2<f32>(0.),covered);
+    var bed_powder=0.;if c.bed.x>0.{bed_powder=clamp(c.powder.bed/c.bed.x,0.,1.);}
     // The moving layer is the column's top as it was laid, as deep as the
     // pair's last flow (peel). In a dense avalanche the grains of both
     // species are in contact and move together: the layer yields and runs
@@ -307,9 +320,12 @@ fn surface_pair(left:u32){
     // the layer uphill); the rate is not solved again for it.
     let forward=flux>0.;
     donor=select(right,left,forward);receiver=select(left,right,forward);
-    top=bed_top(donor);i=top*cfg.nx+donor;c=cells[i];solid=c.bed.x+c.bed.y;
+    top=select(col_r.top,col_l.top,forward);
+    open_r=select(col_l.open,col_r.open,forward);
+    height=select(hr,hl,forward);
+    i=top*cfg.nx+donor;c=cells[i];solid=c.bed.x+c.bed.y;
     if solid<=0.||c.bed.z<=0.{return;}
-    path=surface_path(donor,top,receiver,bed_open(receiver),select(GRAIN_DIAMETER.x,GRAIN_DIAMETER.y,c.bed.y>0.));
+    path=surface_path(donor,top,receiver,open_r,select(GRAIN_DIAMETER.x,GRAIN_DIAMETER.y,c.bed.y>0.));
     if path.source!=top{
         c=cells[path.source*cfg.nx+donor];solid=c.bed.x+c.bed.y;
         if solid<=0.||c.bed.z<=0.{return;}
@@ -323,8 +339,8 @@ fn surface_pair(left:u32){
     // pocket): its sand leaves as the cell holds it.
     let amount=min(path.aperture*packing*abs(flux)*cfg.dt/cfg.h/cfg.h,moving_depth(depth)/cfg.h*packing);
     var requested=amount*share;if path.source==top{requested=peel(donor,amount);}
-    let room=bed_height(donor)*packing/max(requested.x+requested.y,1e-30);
-    let moved=transfer_surface(donor,receiver,requested*min(1.,room));
+    let room=height*packing/max(requested.x+requested.y,1e-30);
+    let moved=transfer_surface(donor,receiver,path,requested*min(1.,room));
     let domain=(moved.x+moved.y)/packing;
     terrain[cfg.nx+left]=vec4<f32>(depth,select(-1.,1.,forward)*domain*cfg.h*cfg.h/cfg.dt,0.,0.);
 }

@@ -162,19 +162,19 @@ fn bed_column(x:u32)->BedColumn{
     result.connected=true;result.open=base;result.height=f32(base);
     for(var y=base;y<cfg.ny;y++){
         let c=cells[y*cfg.nx+x];let wet=liquid(c);
-        result.open=y;let closed=enclosed(x,y);
+        result.open=y;
         // Where the column ends, a pocket that grains in contact bury carries
         // them: the column goes on from the sand it carries. The pocket
         // starts in this row, or over a part-filled bed cell in its free
         // part or the row above; water under it stays in the deposit.
-        if (c.bed.z<=0.||wet<=0.)&&!closed{
+        if (c.bed.z<=0.||wet<=0.)&&!enclosed(x,y){
             let cover=pocket_cover(x,y,false);
             if cover>y&&cover<cfg.ny{y=cover-1u;continue;}
             result.height=f32(y);return result;
         }
         result.top=y;let fraction=occupied_wet_fraction(c);
         result.height=f32(y)+fraction;
-        if fraction<1.-ROUND_GEOMETRY&&!closed&&(y+1u>=cfg.ny||!filled(c,cells[(y+1u)*cfg.nx+x])){
+        if fraction<1.-ROUND_GEOMETRY&&!enclosed(x,y)&&(y+1u>=cfg.ny||!filled(c,cells[(y+1u)*cfg.nx+x])){
             let cover=pocket_cover(x,y+1u,pocket_row(c));
             if cover>y&&cover<cfg.ny{y=cover-1u;continue;}
             return result;
